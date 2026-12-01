@@ -45,9 +45,11 @@ class GenerationRequest:
 
 class ContinuousBatcher:
     def __init__(
-        self, model: Qwen2ForCausalLM, kv_cache: KVCacheManager, eos_token_id: int | None = None
+        self, model: Qwen2ForCausalLM, kv_cache: KVCacheManager,
+        eos_token_id: int | None = None, graph_runner=None,
     ):
         self.model = model
+        self.graph_runner = graph_runner
         self.kv_cache = kv_cache
         self.requests_queue: asyncio.Queue[GenerationRequest] = asyncio.Queue()
         self.max_batch_size = kv_cache.max_batch_size
@@ -399,12 +401,27 @@ class ContinuousBatcher:
         input_idx = torch.tensor(current_tokens, device=self.device, dtype=torch.int32).view(-1, 1)
         batch_indices = torch.tensor(decode_indices, device=self.device, dtype=torch.int32)
 
-        with torch.no_grad():
-            logits = self.model(
-                input_idx, batch_indices, self.kv_cache, self.cos_cache, self.sin_cache
-            )
+        if self.graph_runner is not None:
+            logits = self.graph_runner.replay(input_idx, batch_indices)
+        else:
+            with torch.no_grad():
+                logits = self.model(
+                    input_idx, batch_indices, self.kv_cache, self.cos_cache, self.sin_cache
+                )
 
         self.kv_cache.seq_len[batch_indices] += 1
+
+        # stop requests at the KV context limit before the next step
+        at_limit = (self.kv_cache.seq_len[batch_indices] >= self.kv_cache.max_seq_len).tolist()
+        if any(at_limit):
+            keep = [i for i, hit in enumerate(at_limit) if not hit]
+            for i, hit in enumerate(at_limit):
+                if hit:
+                    self._finish_request(decode_indices[i], reason="Max Context Length")
+            decode_indices = [decode_indices[i] for i in keep]
+            active_requests = [active_requests[i] for i in keep]
+            if not decode_indices:
+                return
 
         next_tokens = self._sample_next_token(logits, active_requests)
 

@@ -49,7 +49,7 @@ def w4a16_kernel(
         k_idx = k_offset + offs_k
         x = tl.load(x_ptrs, mask=(offs_m[:, None] < M) & (k_idx[None, :] < K), other=0.0)
 
-        # Simpler correct unpack: gather per-K word and shift (1 load per K row).
+        
         w_each = tl.load(qw_ptrs + (k_idx // 8)[:, None] * stride_qwk
                          + offs_n[None, :] * stride_qwn,
                          mask=(k_idx[:, None] < K) & mask_col[None, :], other=0)

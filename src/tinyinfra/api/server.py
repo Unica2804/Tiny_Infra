@@ -66,6 +66,16 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("Warmup skipped (CPU device or TINYINFRA_WARMUP=0)")
 
+    if device == "cuda" and os.environ.get("TINYINFRA_CUDA_GRAPHS", "0") == "1" \
+            and os.environ.get("TINYINFRA_WARMUP", "1") != "0":
+        from tinyinfra.engine.graph_runner import GraphRunner
+
+        scheduler.graph_runner = GraphRunner(
+            model, kv_cache, scheduler.cos_cache, scheduler.sin_cache,
+            buckets=(1, 2, 4, 8),
+        )
+        logger.info("CUDA graphs captured")
+
     logger.info("Inference Server initialized successfully.")
     yield
 

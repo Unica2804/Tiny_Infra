@@ -1,5 +1,8 @@
 # This file Initializes the cache manager for the application. It sets up the necessary configurations and ensures that the cache is ready for use.
 import torch
+import triton
+
+from tinyinfra.kernels.kv_insert import kv_insert_decode
 
 
 class KVCacheManager:
@@ -33,8 +36,10 @@ class KVCacheManager:
             (max_batch_size, self.max_blocks_per_seq), -1, dtype=torch.int32, device=device
         )
         
-        self.free_blocks_t = torch.arange(self.total_physical_blocks, device=device, dtype=torch.int32)
-        self.free_count = self.total_physical_blocks
+        # last block reserved for graph padding; never in free pool
+        self.reserved_block = self.total_physical_blocks - 1
+        self.free_blocks_t = torch.arange(self.reserved_block, device=device, dtype=torch.int32)
+        self.free_counter = torch.tensor(self.reserved_block, device=device, dtype=torch.int32)
 
         total_bytes = self.key_cache.element_size() * self.key_cache.nelement() * 2
         print(
@@ -56,11 +61,12 @@ class KVCacheManager:
         candidates = torch.unique(flat_idx)
         uniq = candidates[self.block_tables.view(-1)[candidates] == -1]
         n_new = uniq.numel()
-        if n_new > self.free_count:
+        fc = int(self.free_counter.item())
+        if n_new > fc:
             raise RuntimeError("OOM: No free physical blocks available for allocation.")
-        new_blocks = self.free_blocks_t[self.free_count - n_new : self.free_count]
+        new_blocks = self.free_blocks_t[fc - n_new : fc]
         self.block_tables.view(-1)[uniq] = new_blocks
-        self.free_count -= n_new
+        self.free_counter.fill_(fc - n_new)
 
         physical = self.block_tables.view(-1)[flat_idx]                          # [B,T]
         NB, BS, NH = self.total_physical_blocks, self.block_size, self.num_kv_heads
@@ -81,35 +87,29 @@ class KVCacheManager:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if batch_indices.numel() == 0:
             raise ValueError("batch_indices cannot be empty.")
-        if torch.any(self.seq_len[batch_indices] > self.max_seq_len):
-            raise ValueError("Sequence length exceeds maximum allowed length.")
         if new_keys.ndim == 3:
             new_keys = new_keys.unsqueeze(2)
             new_values = new_values.unsqueeze(2)
         incoming_seq_len = new_keys.size(2)
 
-        # DECODE (T=1)
         if incoming_seq_len == 1:
-            for i, batch_idx in enumerate(batch_indices.tolist()):
-                start_pos = self.seq_len[batch_idx].item()
-                current_token_pos = start_pos
-                if current_token_pos >= self.max_seq_len:
-                    raise ValueError("Sequence length exceeds maximum allowed length.")
-                logical_block_idx = current_token_pos // self.block_size
-                block_offset = current_token_pos % self.block_size
-                if self.block_tables[batch_idx, logical_block_idx] == -1:
-                    if self.free_count <= 0:
-                        raise RuntimeError("OOM: No free physical blocks available for allocation.")
-                    block = int(self.free_blocks_t[self.free_count - 1].item())
-                    self.block_tables[batch_idx, logical_block_idx] = block
-                    self.free_count -= 1
-                physical_block = self.block_tables[batch_idx, logical_block_idx].item()
-                self.key_cache[layer_idx, physical_block, :, block_offset, :] = new_keys[i, :, 0, :]
-                self.value_cache[layer_idx, physical_block, :, block_offset, :] = new_values[i, :, 0, :]
+            self._insert_decode(layer_idx, batch_indices, new_keys, new_values)
         else:
             self._insert_prefill(layer_idx, batch_indices, new_keys, new_values)
 
         return self.block_tables, self.seq_len
+
+    def _insert_decode(self, layer_idx, batch_indices, new_keys, new_values):
+        H, D = self.num_kv_heads, self.head_dim
+        NB, BS = self.total_physical_blocks, self.block_size
+        kv_insert_decode[(batch_indices.numel(),)](
+            self.key_cache, self.value_cache, new_keys, new_values,
+            self.seq_len, self.block_tables, self.free_blocks_t, self.free_counter,
+            layer_idx,
+            self.block_tables.stride(0), self.block_tables.stride(1),
+            BLOCK_SIZE=BS, H=H, D=D, NB=NB, MAX_SEQ=self.max_seq_len,
+            BLOCK_D=triton.next_power_of_2(D),
+        )
 
     def free_batch_slot(self, batch_idx: int) -> None:
         if batch_idx < 0 or batch_idx >= self.max_batch_size:
@@ -118,8 +118,10 @@ class KVCacheManager:
         allocated = (row != -1).nonzero(as_tuple=False).flatten()
         if allocated.numel() > 0:
             ids = row[allocated]
+            ids = ids[ids != self.reserved_block]
             n = ids.numel()
-            self.free_blocks_t[self.free_count : self.free_count + n] = ids
-            self.free_count += n
+            fc = int(self.free_counter.item())
+            self.free_blocks_t[fc : fc + n] = ids
+            self.free_counter.fill_(fc + n)
             row[allocated] = -1
         self.seq_len[batch_idx] = 0

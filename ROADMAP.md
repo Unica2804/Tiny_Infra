@@ -170,8 +170,8 @@ Graphs target the ~70+ kernel launches/step and CPU dispatch, NOT the memory wal
 - [ ] Fused RMSNorm/residual (Phase 3) — kills ~150 tiny elementwise launches/step.
 
 **Capture design:**
-- [ ] Decode-only graphs; prefill (variable length, SDPA) stays eager.
-- [ ] Static input buffers + per-batch-size capture buckets (continuous batching
+- [x] Decode-only graphs; prefill (variable length, SDPA) stays eager.
+- [x] Static input buffers + per-batch-size capture buckets (continuous batching
       changes slot count); copy dynamic input_ids, block_tables, context_length,
       positions into static tensors before `graph.replay()`.
 - [ ] EOS/sampling decisions stay outside the captured region (host needs tokens).
