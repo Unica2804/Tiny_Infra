@@ -5,8 +5,8 @@ Two dispatch points:
   runtime    - this router picks the GEMM kernel for each quantized linear layer
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
 

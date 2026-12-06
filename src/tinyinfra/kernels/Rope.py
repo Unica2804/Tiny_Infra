@@ -67,6 +67,19 @@ def rope_inplace(
     pos_ids: torch.Tensor,
 ):
     """Rotate q and k in place. Same contract as the old CUDA binding."""
+    # CPU layers use the eager rotate-half form
+    if q.device.type != "cuda":
+        half = q.shape[-1] // 2
+        rows = pos_ids.to(cos.device)
+        c = cos[rows].unsqueeze(1).float()
+        s = sin[rows].unsqueeze(1).float()
+        for x in (q, k):
+            left = x[..., :half].float()
+            right = x[..., half:].float()
+            x[..., :half] = (left * c - right * s).to(x.dtype)
+            x[..., half:] = (left * s + right * c).to(x.dtype)
+        return
+
     assert q.is_cuda and k.is_cuda and cos.is_cuda and sin.is_cuda and pos_ids.is_cuda, (
         "All tensors must be CUDA tensors"
     )

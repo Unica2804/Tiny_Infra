@@ -331,6 +331,10 @@ class ContinuousBatcher:
         req.token_queue.put_nowait(_END_OF_STREAM)
 
         self.kv_cache.free_batch_slot(slot_idx)
+        # release the CPU tail cache when offload is active
+        offload = getattr(getattr(self.model, "model", None), "offload", None)
+        if offload is not None:
+            offload.free_batch_slot(slot_idx)
         self.active_slots[slot_idx] = None
 
         if error:

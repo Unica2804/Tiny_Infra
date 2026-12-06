@@ -1,8 +1,5 @@
 import torch
 
-from tinyinfra.engine.cache_manager import KVCacheManager
-from tinyinfra.models.qwen_2 import Qwen2ForCausalLM
-
 
 class GraphRunner:
     def __init__(self, model, kv_cache, cos_cache, sin_cache, buckets=(1, 2, 4, 8)):

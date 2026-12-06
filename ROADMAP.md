@@ -178,8 +178,8 @@ Graphs target the ~70+ kernel launches/step and CPU dispatch, NOT the memory wal
 - [ ] Flag-gated (`TINYINFRA_CUDA_GRAPHS=1`), parity test against graph-off path.
 
 **Reality check:** expected gain ~15–25% wall-clock on top of the prerequisites,
-not 2×. Explicitly **incompatible with Phase 5 streaming weights** (H2D copies +
-changing residency break static capture) — graphs disabled when streaming is on.
+not 2×. Explicitly **incompatible with Phase 5 layer offload** (CPU tail layers and device
+transfers break static capture) — graphs disabled while offload is active.
 
 **Done when:** graphed decode path matches graph-off greedy tokens, and the benchmark
 table shows the launch-overhead delta at batch 1/4/8.
@@ -226,31 +226,22 @@ at 0.5B; the real showcase is 7B-class in Phase 5._
 **Done when:** AWQ W4A16 + W8A8 checkpoints load and serve; parity + tok/s + VRAM
 measured and documented; all runtime tests green on every supported quant format.
 
-## Phase 5 — Streaming weights (engine feature, model-agnostic)
-*(2–3 weeks)*
+## Phase 5 — Layer offload (models larger than VRAM)
+*(engine feature, model-agnostic)*
 
-Generic capability: for any supported model, stream weights layer-by-layer from an
-mmap'd file to VRAM, overlapping H2D copies with compute. Not model-specific.
+llama.cpp-style split: the first N layers stay resident on GPU; the rest stay
+resident in system RAM and run on CPU. Only hidden states cross between devices.
 
-- [ ] safetensors loaded with `safe_open` (lazy, mmap-backed; NVMe-friendly).
-- [ ] Pinned ping-pong staging buffers; dedicated CUDA copy stream; prefetch depth
-      (default 2 layers) configurable.
-- [ ] Forward pass streams each transformer layer's weights into the buffer for the
-      current layer; evict after use; KV cache/activations/logits stay on GPU.
-- [ ] batching amortizes per-pass weight traffic (stream once per step regardless of
-      batch size) — streaming helps throughput per request under load.
-- [ ] **lm_head handled explicitly**: for large-vocab models it can be ~20% of per-token
-      bytes; stream it like a layer, or keep resident when only lm_head fits; configurable.
-- [ ] Embeddings: keep resident (cheap) or stream — configurable.
-- [ ] Quant × stream composition: `--stream-weights` + an AWQ W4A16 checkpoint halves
-      every byte moved (documented as the headline pairing; 7B W4 ≈ 4.5 GB vs 14 GB FP16).
-- [ ] Boot-time VRAM budget check: report weights resident budget, KV cache allocation,
-      streaming buffers; refuse (with a clear message) if KV + 2 streaming buffers don't fit.
-- [ ] Metrics: bytes streamed/s, prefetch stall time, per-layer wait time exposed in logs.
+- [x] `load_model(..., gpu_layers=N)` and `TINYINFRA_GPU_LAYERS=N`.
+- [x] Embeddings, final norm, and `lm_head` stay on GPU.
+- [x] CPU tail execution: device-aware RMSNorm/RoPE/MLP/attention, CPU KV cache,
+      and quantized linears served by a cached CPU dequantization.
+- [x] CUDA graphs disabled while offload is active.
+- [ ] Validate a genuinely larger-than-VRAM checkpoint end to end.
+- [ ] Tune CPU throughput (fp32 dequant cache today; fused CPU quant kernels later).
 
-**Done when:** a model larger than VRAM generates correctly at a measured tok/s
-(e.g., Qwen2.5-7B-Instruct AWQ on the 4 GB RTX 2050), and the feature is a config
-flag, not a code path fork.
+**Done when:** a model larger than VRAM generates correctly at a measured tok/s,
+and the split is a config flag rather than a code-path fork.
 
 ## Phase 6 — Serving hardening (prototype for other tools/users)
 *(1–2 weeks)*
@@ -317,14 +308,14 @@ reference, and it serves through the normal API/TUI.
 
 ```
 P0 → P1 → P2 → P3 → (warmup + cache-vectorize) → P4A/4B ─┬→ P3½ CUDA graphs → P6 → P7
-                                                        └→ P5 (streaming; graphs OFF) → P6
+                                                        └→ P5 (layer offload; graphs OFF) → P6
                                           P4C (W8A8) → P8 (harness, ongoing)
 ```
 
-Phase 5 depends on Phase 4 Stage B being correct (streaming FP16 is not viable).
+Phase 5 builds on the Phase 4 quant path; CPU tail layers dequantize once at load.
 Phase 6 is independent of 4–5 and can overlap. P7 needs P2's Triton infrastructure.
 P3½ depends on warmup + cache vectorization + Phase 4 GEMMs + Phase 3 fusion — it
-sits after quant, before streaming; incompatible with streaming (mutually exclusive flags).
+sits after quant; incompatible with layer offload (mutually exclusive flags).
 
 ## Explicitly out of scope (for now)
 
@@ -340,10 +331,10 @@ serving, LoRA/adapters, embeddings endpoint, in-engine quantization (calibrate).
 | AWQ/GPTQ key-layout variance across checkpoints | tolerant loader on top of the Phase-1 native loader; one validated reference checkpoint per format; clear errors on unknown layouts |
 | HF `config.json` variance across Qwen archs/sizes | tolerant config parsing with validated reference per arch (Qwen2 dense family first); unknown `model_type` → explicit error, never silent defaults |
 | llm-compressor config variance for W8A8 | same strategy — read `quantization_config.json`, tolerate static per-tensor and dynamic per-token activation schemes; validated reference checkpoint required |
-| Streaming slower than hoped (PCIe 3.0 x16 ≈ 16 GB/s) | W4 streaming (≈4.5 GB) as headline; benchmark prefetch depth; page-cache warm reads; document floor formula `bytes/PCIe_bw` |
-| VRAM pressure (weights + KV cache) | boot-time budget check; KV cache after weights; streaming buffers bounded at 2 layers |
+| CPU tail layers are slow | Keep as many layers on GPU as VRAM allows; tune CPU dequant kernels later |
+| VRAM pressure (weights + KV cache) | size GPU KV cache to the resident prefix only; CPU KV cache holds the tail |
 | P7 scope creep | text-only, flag-gated; P7 only after P6 ships |
-| CUDA graphs capture fails on dynamic shapes | static buffers + batch buckets; flag-gated; disable whenever streaming is active |
+| CUDA graphs capture fails on dynamic shapes | static buffers + batch buckets; flag-gated; disable whenever layer offload is active |
 | Dependency drift again | `pyproject.toml` is the single source; CI reinstalls from scratch |
 
 ## Rough effort

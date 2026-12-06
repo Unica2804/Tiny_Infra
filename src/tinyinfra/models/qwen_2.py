@@ -74,7 +74,30 @@ class Qwen2Attention(nn.Module):
             new_values=value_states.transpose(1, 2),
         )
         # Execution router to route between prefill and decode
-        if q_length > 1:
+        if hidden_states.device.type != "cuda" and q_length == 1:
+            # CPU layers gather their own KV cache with SDPA math
+            ctx = context_length[batch_indices] + q_length
+            outs = []
+            for i in range(batch_size):
+                slot = int(batch_indices[i].item())
+                length = int(ctx[i].item())
+                positions = torch.arange(length, device=hidden_states.device)
+                phys = block_tables[slot, positions // kv_cache.block_size]
+                offs = positions % kv_cache.block_size
+                k_seq = kv_cache.key_cache[layer_idx, phys, :, offs, :]
+                v_seq = kv_cache.value_cache[layer_idx, phys, :, offs, :]
+                reps = self.num_heads // self.num_kv_heads
+                k_rep = k_seq.transpose(0, 1).repeat_interleave(reps, dim=0)
+                v_rep = v_seq.transpose(0, 1).repeat_interleave(reps, dim=0)
+                scores = torch.einsum(
+                    "hd,hld->hl", query_states[i, 0].float(), k_rep.float()
+                ) * (self.head_dim ** -0.5)
+                probs = torch.softmax(scores, dim=-1)
+                outs.append(
+                    torch.einsum("hl,hld->hd", probs, v_rep.float()).to(query_states.dtype)
+                )
+            attn_output = torch.stack(outs).unsqueeze(1)
+        elif q_length > 1:
             # # prefill mode, we will use pytorch sdpa
             # num_repeats = self.num_heads // self.num_kv_heads
             # k_contig = key_states.repeat_interleave(num_repeats, dim=2)
@@ -120,8 +143,8 @@ class Qwen2MLP(nn.Module):
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         from tinyinfra.engine.quant.linear import QuantLinear
-        if isinstance(self.gate_proj, QuantLinear):
-            # Quantized path: each projection dispatches to its Triton dequant GEMM.
+        if x.device.type != "cuda" or isinstance(self.gate_proj, QuantLinear):
+            # CPU and quantized layers run projections directly.
             h = x.view(-1, x.shape[-1])
             g = torch.nn.functional.silu(self.gate_proj(h)) * self.up_proj(h)
             out = self.down_proj(g) + residual.view(-1, residual.shape[-1])
@@ -213,11 +236,24 @@ class Qwen2Model(nn.Module):
 
         hidden_states = self.embed_tokens(input_ids)
 
-        for layer_idx, layers in enumerate(self.layers):
-            # Pass the hidden states through each decoder layer, along with position ids and attention mask
-            hidden_states = layers(
+        # GPU prefix, then CPU tail when offload is attached
+        offload = getattr(self, "offload", None)
+        gpu_layers = offload.gpu_layers if offload is not None else len(self.layers)
+        for layer_idx in range(gpu_layers):
+            hidden_states = self.layers[layer_idx](
                 hidden_states, pos_id, layer_idx, batch_indices, kv_cache, cos_cache, sin_cache
             )
+        if offload is not None and gpu_layers < len(self.layers):
+            dest = hidden_states.device
+            cpu_kv, cpu_bi, cpu_pos, cpu_cos, cpu_sin = offload.prepare(
+                kv_cache, batch_indices, pos_id, cos_cache, sin_cache
+            )
+            hidden_states = hidden_states.to("cpu")
+            for local_idx, layer_idx in enumerate(range(gpu_layers, len(self.layers))):
+                hidden_states = self.layers[layer_idx](
+                    hidden_states, cpu_pos, local_idx, cpu_bi, cpu_kv, cpu_cos, cpu_sin
+                )
+            hidden_states = hidden_states.to(dest)
         # Apply the final RMS normalization to the output hidden states
         return self.norm(hidden_states)
 

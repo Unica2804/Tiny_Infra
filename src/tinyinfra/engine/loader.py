@@ -16,11 +16,7 @@ from safetensors.torch import load_file
 
 from tinyinfra.engine.quant import get_adapter
 from tinyinfra.engine.quant.linear import QuantLinear
-from tinyinfra.models import (
-    get_config_class,
-    get_model_class,
-    supported_model_types,
-)
+from tinyinfra.models import get_config_class, get_model_class
 
 logger = logging.getLogger("tinyinfra.loader")
 
@@ -57,6 +53,7 @@ def load_model(
     model_ref: str | os.PathLike,
     device: str = "cuda",
     dtype: torch.dtype | None = None,
+    gpu_layers: int | None = None,
 ) -> LoadedModel:
     """Load a native checkpoint. No custom weight layouts, no translation step."""
     model_dir = resolve_model_dir(model_ref)
@@ -76,6 +73,15 @@ def load_model(
 
     if dtype is None:
         dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    # unset means every layer lives on the target device
+    if gpu_layers is None:
+        gpu_layers = config.num_layers
+    if not 0 <= gpu_layers <= config.num_layers:
+        raise ValueError(f"gpu_layers must be between 0 and {config.num_layers}")
+    if gpu_layers < config.num_layers and (
+        not device.startswith("cuda") or not torch.cuda.is_available()
+    ):
+        raise ValueError("Layer offload requires a CUDA device")
 
     model = model_cls(config)
     expected = set(model.state_dict().keys())
@@ -99,7 +105,6 @@ def load_model(
         if group is None or group == -1:
             group = config.hidden_size  # per-channel: one scale per output column
         group = int(group)
-        skip = set(quant_cfg.get("modules_to_not_convert") or [])
 
     shards = sorted(model_dir.glob("*.safetensors"))
     if not shards:
@@ -176,7 +181,21 @@ def load_model(
         model.lm_head.weight = model.model.embed_tokens.weight
         logger.info("Tied lm_head.weight -> embed_tokens.weight")
 
-    model = model.to(device=device, dtype=dtype).eval()
+    # place the prefix on GPU and leave the tail resident on CPU
+    if gpu_layers >= config.num_layers:
+        model = model.to(device=device, dtype=dtype).eval()
+    else:
+        model.model.embed_tokens.to(device=device, dtype=dtype)
+        for i, layer in enumerate(model.model.layers):
+            layer.to(device=device if i < gpu_layers else "cpu", dtype=dtype)
+        model.model.norm.to(device=device, dtype=dtype)
+        if not config.tie_word_embeddings:
+            model.lm_head.to(device=device, dtype=dtype)
+        model.eval()
+        from tinyinfra.streaming.offload import LayerOffload
+
+        model.model.offload = LayerOffload(gpu_layers, config.num_layers)
+        logger.info("Layer offload: %d GPU / %d CPU", gpu_layers, config.num_layers - gpu_layers)
     logger.info(
         "Loaded %s (%s): %d layers, vocab %d -> %s",
         model_ref,

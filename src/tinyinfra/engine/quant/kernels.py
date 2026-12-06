@@ -1,12 +1,11 @@
 import torch
 
-"""Kernel adapters for the quant router — uniform fn(x, qt) -> y signature."""
-
 from tinyinfra.engine.quant.router import QuantTensor, register_kernel
 from tinyinfra.kernels.quants.w4a16 import w4a16_matmul
-from tinyinfra.kernels.quants.w8a16 import w8a16_matmul
 from tinyinfra.kernels.quants.w8a8 import quantize_int8, w8a8_matmul
+from tinyinfra.kernels.quants.w8a16 import w8a16_matmul
 
+"""Kernel adapters for the quant router — uniform fn(x, qt) -> y signature."""
 
 @register_kernel("W8A16")
 def _w8a16(x: torch.Tensor, qt: QuantTensor) -> torch.Tensor:

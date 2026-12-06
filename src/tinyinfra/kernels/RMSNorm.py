@@ -45,6 +45,11 @@ def rmsnorm_kernel(
 
 
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    # CPU layers use the eager form
+    if x.device.type != "cuda":
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+
     shape = x.shape
     h = x.reshape(-1, shape[-1])
     out = torch.empty_like(h)
@@ -58,6 +63,11 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.T
 def fused_add_rmsnorm(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # CPU layers use the eager form
+    if x.device.type != "cuda":
+        summed = x + residual
+        return rmsnorm(summed, weight, eps), summed
+
     shape = x.shape
     h = x.reshape(-1, shape[-1])
     r = residual.reshape(-1, shape[-1])

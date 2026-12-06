@@ -100,6 +100,11 @@ class KVCacheManager:
         return self.block_tables, self.seq_len
 
     def _insert_decode(self, layer_idx, batch_indices, new_keys, new_values):
+        # CPU cache uses the vectorized prefill writer
+        if self.device.type != "cuda":
+            self._insert_prefill(layer_idx, batch_indices, new_keys, new_values)
+            return
+
         H, D = self.num_kv_heads, self.head_dim
         NB, BS = self.total_physical_blocks, self.block_size
         kv_insert_decode[(batch_indices.numel(),)](

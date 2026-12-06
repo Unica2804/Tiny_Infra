@@ -28,13 +28,18 @@ async def lifespan(app: FastAPI):
     tokenizer = AutoTokenizer.from_pretrained(model_ref)
 
     model_name = model_ref.rstrip("/").split("/")[-1]
-    loaded = load_model(model_ref, device=device)
+    # unset or blank means every layer loads on the target device
+    gpu_layers_env = os.environ.get("TINYINFRA_GPU_LAYERS", "").strip()
+    gpu_layers = int(gpu_layers_env) if gpu_layers_env else None
+    loaded = load_model(model_ref, device=device, gpu_layers=gpu_layers)
     model, config = loaded.model, loaded.config
+    offload = getattr(model.model, "offload", None)
+    kv_layers = offload.gpu_layers if offload is not None else config.num_layers
 
     kv_cache = KVCacheManager(
         max_batch_size=8,
         max_seq_len=1024,
-        num_layers=config.num_layers,
+        num_layers=kv_layers,
         num_kv_heads=config.num_key_value_heads,
         head_dim=config.hidden_size // config.num_attention_heads,
         block_size=16,
@@ -66,7 +71,8 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("Warmup skipped (CPU device or TINYINFRA_WARMUP=0)")
 
-    if device == "cuda" and os.environ.get("TINYINFRA_CUDA_GRAPHS", "0") == "1" \
+    # graphs capture GPU-only execution, so layer offload disables them
+    if device == "cuda" and offload is None and os.environ.get("TINYINFRA_CUDA_GRAPHS", "0") == "1" \
             and os.environ.get("TINYINFRA_WARMUP", "1") != "0":
         from tinyinfra.engine.graph_runner import GraphRunner
 
