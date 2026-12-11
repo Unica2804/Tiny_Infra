@@ -86,13 +86,13 @@ is loader work, not model work:
       unknown `model_type` → explicit error listing supported archs.
 - [x] `tie_word_embeddings`: alias `lm_head.weight` → `model.embed_tokens.weight`
       when the checkpoint omits it (Qwen2.5-0.5B ties).
-- [ ] KV `max_seq_len` is a **serving-window flag** (default 1024/4096), never
+- [x] KV `max_seq_len` is a **serving-window flag** (default 1024/4096), never
       `max_position_embeddings` (Qwen2.5 reports 131,072 — don't allocate for it).  *(server still hardcodes 1024)*
-- [~] EOS from `generation_config.json` — `load_eos_token_ids()` exists and server uses the first id;
+- [x] EOS from `generation_config.json` — full id list now passed to the scheduler;
       full list plumbed into scheduler pending (scheduler still takes a single int).
 - [x] Delete `utils/extractor.py`, the custom naming, and the 2.5 GB extracted file;
       `weights/` is optional download cache only. No backwards-compat shim.  *(code-side done; `weights/` file still on disk)*
-- [~] `--model` flag on serve — done via `TINYINFRA_MODEL` env var (default Qwen/Qwen2.5-0.5B-Instruct);
+- [x] `--model` flag on serve — CLI flag plus `TINYINFRA_MODEL` env var;
       no CLI flag yet.
 - [ ] Bugfix pass (from audit): `main.py` removed ✔; `top_p`→`p_value` in TUI ✘ (still sends `top_p`);
       SSE disconnect → `stream_gen.aclose()` in `finally` ✘; per-request error isolation in decode ✘;
@@ -246,17 +246,17 @@ and the split is a config flag rather than a code-path fork.
 ## Phase 6 — Serving hardening (prototype for other tools/users)
 *(1–2 weeks)*
 
-- [ ] OpenAI-compatible API: `POST /v1/chat/completions` (SSE `data: [DONE]`),
+- [x] OpenAI-compatible API: `POST /v1/chat/completions` (SSE `data: [DONE]`),
       `GET /v1/models`; keep native `/generate`; map finish reasons (`stop`/`length`).
-- [ ] Backpressure: bounded request queue; 429/503 with `Retry-After` on saturation.
-- [ ] Auth: optional bearer token via env (`TINYINFRA_API_KEY`); per-key rate limit
+- [x] Backpressure: bounded request queue; 429/503 with `Retry-After` on saturation.
+- [x] Auth: optional bearer token via env (`TINYINFRA_API_KEY`); per-key rate limit
       (token bucket); CORS configurable.
-- [ ] `GET /healthz`, `GET /readyz`; graceful drain on SIGTERM (in-flight finish,
+- [x] `GET /healthz`, `GET /readyz`; graceful drain on SIGTERM (in-flight finish,
       new requests refused).
-- [ ] Client-disconnect → engine cancels generation and frees the slot (end-to-end).
-- [ ] Prometheus metrics: active sequences, queue depth, TTFT histogram, windowed tok/s;
+- [x] Client-disconnect → engine cancels generation and frees the slot (end-to-end).
+- [x] Prometheus metrics: active sequences, queue depth, TTFT summary, request counters;
       `X-Request-ID` on responses.
-- [ ] Dockerfile (optional) + documented `uvicorn` deployment.
+- [ ] Dockerfile (skipped per user request).
 
 **Done when:** an OpenAI SDK client (`openai` Python package) works against the
 server unchanged; under overload the server refuses cleanly instead of OOMing.

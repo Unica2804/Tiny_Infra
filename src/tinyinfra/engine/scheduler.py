@@ -13,6 +13,14 @@ logger = logging.getLogger("inference_engine")
 _END_OF_STREAM = object()
 
 
+class BackpressureError(RuntimeError):
+    """Request queue is full."""
+
+
+class DrainingError(RuntimeError):
+    """Server is shutting down and not accepting requests."""
+
+
 # Class to hold user generation request information
 class GenerationRequest:
     def __init__(
@@ -47,17 +55,27 @@ class ContinuousBatcher:
     def __init__(
         self, model: Qwen2ForCausalLM, kv_cache: KVCacheManager,
         eos_token_id: int | None = None, graph_runner=None,
+        eos_token_ids: list[int] | None = None, max_queue_size: int | None = None,
     ):
         self.model = model
         self.graph_runner = graph_runner
         self.kv_cache = kv_cache
-        self.requests_queue: asyncio.Queue[GenerationRequest] = asyncio.Queue()
         self.max_batch_size = kv_cache.max_batch_size
+        self.max_queue_size = max_queue_size or self.max_batch_size * 4
+        self.requests_queue: asyncio.Queue[GenerationRequest] = asyncio.Queue(
+            maxsize=self.max_queue_size
+        )
+        self.draining = False
         # List to represent the physical cache slots, initialized with zeroes
         self.active_slots: list[GenerationRequest | None] = [None] * self.max_batch_size
         self.device = kv_cache.device
         self.cos_cache, self.sin_cache = self._init_rope_cache()
+        ids = eos_token_ids if eos_token_ids is not None else (
+            [eos_token_id] if eos_token_id is not None else []
+        )
+        self.eos_token_ids = set(ids)
         self.eos_token_id = eos_token_id
+        self.total_generated_tokens = 0
         # Engine-Level Throughput Tracking (vLLM style)
         self.report_interval: float = 1.0  # seconds
         self.throughput_window_start: float = time.monotonic()
@@ -96,6 +114,7 @@ class ContinuousBatcher:
 
         # Append and push token
         req.generated_tokens.append(token_id)
+        self.total_generated_tokens += 1
         req.token_queue.put_nowait(token_id)
 
     async def generate_stream(
@@ -116,8 +135,12 @@ class ContinuousBatcher:
 
         # Create a new generation request
         request = GenerationRequest(prompt_tokens, max_new_tokens, temperature, p_value, top_k)
-        # Add the request to the queue
-        await self.requests_queue.put(request)
+        # Add the request to the bounded queue
+        self.check_admission()
+        try:
+            self.requests_queue.put_nowait(request)
+        except asyncio.QueueFull:
+            raise BackpressureError("Request queue is full") from None
 
         try:
             while True:
@@ -148,6 +171,35 @@ class ContinuousBatcher:
             tokens.append(token)
         return tokens
 
+    def check_admission(self):
+        if self.draining:
+            raise DrainingError("Server is shutting down")
+        if self.requests_queue.full():
+            raise BackpressureError("Request queue is full")
+
+    def begin_drain(self):
+        self.draining = True
+
+    def is_idle(self) -> bool:
+        return self.requests_queue.empty() and not self._has_active_requests()
+
+    async def wait_idle(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.is_idle() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return self.is_idle()
+
+    def force_shutdown(self, reason: str = "Server shutting down"):
+        while not self.requests_queue.empty():
+            req = self.requests_queue.get_nowait()
+            req.error = RuntimeError(reason)
+            req.finish_reason = "error"
+            req.completion_event.set()
+            req.token_queue.put_nowait(_END_OF_STREAM)
+        for slot_idx in range(self.max_batch_size):
+            if self.active_slots[slot_idx] is not None:
+                self._finish_request(slot_idx, reason=reason, error=RuntimeError(reason))
+
     async def run_loop(self):
         logger.info("ContinuousBatcher background loop started.")
         while True:
@@ -170,9 +222,6 @@ class ContinuousBatcher:
         elapsed = now - self.throughput_window_start
 
         if elapsed >= self.report_interval:
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-
             now = time.monotonic()
             elapsed = now - self.throughput_window_start
 
@@ -276,6 +325,12 @@ class ContinuousBatcher:
                 new_request = self.requests_queue.get_nowait()
                 if new_request.is_cancelled:
                     continue
+                # graph padding leaves a reserved block and seq_len=1 on idle slots
+                if (self.graph_runner is not None
+                        and self.kv_cache.block_tables[i, 0].item() == self.kv_cache.reserved_block):
+                    torch.cuda.synchronize()
+                    self.kv_cache.block_tables[i, 0] = -1
+                    self.kv_cache.seq_len[i] = 0
                 self.active_slots[i] = new_request
                 logger.info(f"Assigned new request to Cache slot {i}")
 
@@ -300,15 +355,17 @@ class ContinuousBatcher:
 
         successful_prefills = 0
 
+        prefill_tokens = 0
         for slot_idx in prefill_indices:
             try:
+                prefill_tokens += len(self.active_slots[slot_idx].prompt_tokens)
                 self._execute_prefill(slot_idx)
                 successful_prefills += 1
             except Exception as e:
                 self._finish_request(slot_idx, reason="Error during prefill", error=e)
 
-        self.window_prefill_tokens += successful_prefills
-        self.total_prefill_tokens += successful_prefills
+        self.window_prefill_tokens += prefill_tokens
+        self.total_prefill_tokens += prefill_tokens
 
         # we batch all decode requests together for efficiency to maximize paged_attn
         if decode_indices:
@@ -382,7 +439,7 @@ class ContinuousBatcher:
         # req.generated_tokens.append(next_token)
         # req.token_queue.put_nowait(next_token)
 
-        hit_eos = (self.eos_token_id is not None) and (next_token == self.eos_token_id)
+        hit_eos = next_token in self.eos_token_ids
         hit_max_tokens = len(req.generated_tokens) >= req.max_new_tokens
 
         if hit_eos or hit_max_tokens:
@@ -434,7 +491,7 @@ class ContinuousBatcher:
             new_token = next_tokens[i]
             self._record_token_emission(req, new_token)
 
-            hit_eos = (self.eos_token_id is not None) and (new_token == self.eos_token_id)
+            hit_eos = new_token in self.eos_token_ids
             hit_max_tokens = len(req.generated_tokens) >= req.max_new_tokens
 
             if hit_eos or hit_max_tokens:
